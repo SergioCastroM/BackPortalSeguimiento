@@ -54,9 +54,9 @@ Cuando termine, ve a **Ir al recurso** para abrir tu App Service.
    - **Pila**: Python 3.11 (o la que hayas elegido).
    - **Inicio rápido**: Si usas Gunicorn/uvicorn, en **Comando de inicio** puedes poner, por ejemplo:
      ```bash
-     gunicorn -w 4 -k uvicorn.workers.UvicornWorker app.main:app
+     gunicorn -w 2 -k uvicorn.workers.UvicornWorker --timeout 120 app.main:app
      ```
-     (En este repo la app está en `app.main:app`.)
+     (En este repo la app está en `app.main:app`. `--timeout 120` evita el 500 al procesar Excel Sisben grandes; el default de Gunicorn es 30s.)
 
 ### 2.2 Variables de entorno (Configuración de la aplicación)
 
