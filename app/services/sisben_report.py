@@ -8,7 +8,6 @@ from __future__ import annotations
 
 import io
 import re
-from collections import defaultdict
 from datetime import date, datetime
 from typing import Any
 
@@ -32,7 +31,6 @@ def _tipo_ficha_desde_nombre_solicitante(text: str) -> str:
     if not s:
         return "(Sin tipo)"
     s = re.sub(r"\s+", " ", s)
-    # Regla principal: separador espacio-guión-espacio (o variantes de espacios)
     parts = re.split(r"\s+-\s+", s, maxsplit=1)
     if len(parts) >= 2 and parts[0].strip():
         return parts[0].strip()[:300]
@@ -149,18 +147,63 @@ def _detect_columns(df: pd.DataFrame) -> tuple[int, int, int | None, list[str]]:
     return idx_fecha, idx_nombre, idx_direccion, warnings
 
 
-def _cell_str(row: Any, idx: int | None) -> str:
-    if idx is None or len(row) <= idx:
-        return ""
-    val = row.iloc[idx]
-    if val is None or (isinstance(val, float) and pd.isna(val)):
-        return ""
-    return str(val).strip()
+def _series_tipos_ficha(nombres: pd.Series) -> pd.Series:
+    """Extrae el tipo de ficha (texto antes de ' - ') de forma vectorizada."""
+    s = (
+        nombres.fillna("")
+        .astype(str)
+        .str.strip()
+        .str.replace(r"\s+", " ", regex=True)
+    )
+    # Primera parte antes de " - "; si no hay separador, queda el texto completo.
+    tipo = s.str.split(r"\s+-\s+", n=1, expand=True)[0].str.strip()
+    tipo = tipo.where(tipo != "", "(Sin tipo)")
+    return tipo.str.slice(0, 300)
+
+
+def _series_anio_mes(fechas: pd.Series) -> tuple[pd.Series, pd.Series]:
+    """
+    Convierte la columna Fecha a (año, mes) de forma mayormente vectorizada.
+    Las cadenas ambiguas usan la misma heurística M/D/Y del parser original.
+    """
+    # Caso rápido: ya vienen como datetime
+    if pd.api.types.is_datetime64_any_dtype(fechas):
+        ts = pd.to_datetime(fechas, errors="coerce")
+        return ts.dt.year.astype("Int64"), ts.dt.month.astype("Int64")
+
+    # Serial numérico Excel
+    if pd.api.types.is_numeric_dtype(fechas):
+        nums = pd.to_numeric(fechas, errors="coerce")
+        mask = nums.between(35_000, 120_000)
+        ts = pd.Series(pd.NaT, index=fechas.index, dtype="datetime64[ns]")
+        if mask.any():
+            ts.loc[mask] = pd.to_datetime(
+                nums.loc[mask], unit="D", origin="1899-12-30", errors="coerce"
+            )
+        return ts.dt.year.astype("Int64"), ts.dt.month.astype("Int64")
+
+    # Cadenas / mixtas: intentar formato US típico del export Sisben, luego fallback
+    as_str = fechas.fillna("").astype(str).str.strip()
+    ts = pd.to_datetime(as_str, format="%m/%d/%Y %I:%M:%S %p", errors="coerce")
+    faltan = ts.isna() & as_str.ne("") & as_str.str.lower().ne("nan")
+    if faltan.any():
+        # Fallback con heurística fila a fila solo para las que fallaron (pocas en la práctica)
+        parsed = as_str.loc[faltan].map(_parse_fecha)
+        anios_f = parsed.map(lambda x: x[0])
+        meses_f = parsed.map(lambda x: x[1])
+        out_anio = ts.dt.year.astype("Int64")
+        out_mes = ts.dt.month.astype("Int64")
+        out_anio.loc[faltan] = pd.array(anios_f.tolist(), dtype="Int64")
+        out_mes.loc[faltan] = pd.array(meses_f.tolist(), dtype="Int64")
+        return out_anio, out_mes
+    return ts.dt.year.astype("Int64"), ts.dt.month.astype("Int64")
 
 
 def parse_sisben_excel(content: bytes) -> dict[str, Any]:
     """
     Lee el Excel y devuelve filas normalizadas + agregaciones.
+    Implementación vectorizada (evita iterrows) para no saturar el worker en Azure
+    con archivos grandes (~20k+ filas).
     """
     df = pd.read_excel(io.BytesIO(content), header=0, engine="openpyxl")
     warnings: list[str] = []
@@ -179,81 +222,120 @@ def parse_sisben_excel(content: bytes) -> dict[str, Any]:
     idx_fecha, idx_nombre, idx_direccion, det_warnings = _detect_columns(df)
     warnings.extend(det_warnings)
 
-    filas: list[dict[str, Any]] = []
-    por_tipo: dict[str, int] = defaultdict(int)
-    por_tipo_anio: dict[tuple[str, int], int] = defaultdict(int)
-    por_tipo_mes: dict[tuple[str, int, int], int] = defaultdict(int)
-    cnt_nombre_completo: dict[str, int] = defaultdict(int)
-    cnt_direccion: dict[str, int] = defaultdict(int)
+    nombres = df.iloc[:, idx_nombre]
+    fechas = df.iloc[:, idx_fecha]
+    nombre_txt = nombres.fillna("").astype(str).str.strip()
+    # Evitar literales "nan" de celdas vacías convertidas
+    nombre_txt = nombre_txt.where(~nombre_txt.str.lower().isin(["nan", "none"]), "")
 
-    for _, row in df.iterrows():
-        raw_nombre = row.iloc[idx_nombre] if len(row) > idx_nombre else None
-        raw_fecha = row.iloc[idx_fecha] if len(row) > idx_fecha else None
-        nombre_txt = "" if raw_nombre is None or (isinstance(raw_nombre, float) and pd.isna(raw_nombre)) else str(raw_nombre).strip()
-        dir_txt = _cell_str(row, idx_direccion)
-        if nombre_txt:
-            cnt_nombre_completo[nombre_txt] += 1
-        if dir_txt:
-            cnt_direccion[dir_txt] += 1
-        tipo_ficha = _tipo_ficha_desde_nombre_solicitante(nombre_txt)
-        anio, mes = _parse_fecha(raw_fecha)
+    if idx_direccion is not None:
+        dir_txt = df.iloc[:, idx_direccion].fillna("").astype(str).str.strip()
+        dir_txt = dir_txt.where(~dir_txt.str.lower().isin(["nan", "none"]), "")
+    else:
+        dir_txt = pd.Series("", index=df.index, dtype=str)
 
-        filas.append(
-            {
-                "tipo_ficha": tipo_ficha,
-                "nombre_solicitante": nombre_txt[:500],
-                "anio": anio,
-                "mes": mes,
-                "mes_label": f"{anio}-{mes:02d}" if anio and mes else None,
-            }
-        )
-        por_tipo[tipo_ficha] += 1
-        if anio is not None:
-            por_tipo_anio[(tipo_ficha, anio)] += 1
-        if anio is not None and mes is not None:
-            por_tipo_mes[(tipo_ficha, anio, mes)] += 1
+    tipo_ficha = _series_tipos_ficha(nombre_txt)
+    anio, mes = _series_anio_mes(fechas)
 
-    sin_fecha = sum(1 for f in filas if f["anio"] is None)
+    work = pd.DataFrame(
+        {
+            "tipo_ficha": tipo_ficha,
+            "nombre_solicitante": nombre_txt.str.slice(0, 500),
+            "direccion": dir_txt,
+            "anio": anio,
+            "mes": mes,
+        }
+    )
+
+    sin_fecha = int(work["anio"].isna().sum())
     if sin_fecha:
         warnings.append(
             f"{sin_fecha} fila(s) sin fecha válida en la columna Fecha "
             "(no entran en agregados por tipo+año ni por tipo+mes)."
         )
 
-    por_tipo_list = [{"tipo_ficha": k, "cantidad": v} for k, v in sorted(por_tipo.items(), key=lambda x: -x[1])]
+    por_tipo = (
+        work.groupby("tipo_ficha", dropna=False)
+        .size()
+        .sort_values(ascending=False)
+        .reset_index(name="cantidad")
+    )
+    por_tipo_list = [
+        {"tipo_ficha": str(r.tipo_ficha), "cantidad": int(r.cantidad)}
+        for r in por_tipo.itertuples(index=False)
+    ]
+
+    con_anio = work.dropna(subset=["anio"])
+    por_tipo_anio = (
+        con_anio.groupby(["tipo_ficha", "anio"], dropna=False)
+        .size()
+        .reset_index(name="cantidad")
+        .sort_values(["anio", "tipo_ficha"])
+    )
     por_tipo_anio_list = [
-        {"tipo_ficha": tf, "anio": a, "cantidad": c}
-        for (tf, a), c in sorted(por_tipo_anio.items(), key=lambda kv: (kv[0][1], kv[0][0]))
+        {"tipo_ficha": str(r.tipo_ficha), "anio": int(r.anio), "cantidad": int(r.cantidad)}
+        for r in por_tipo_anio.itertuples(index=False)
     ]
+
+    con_mes = work.dropna(subset=["anio", "mes"])
+    por_tipo_mes = (
+        con_mes.groupby(["tipo_ficha", "anio", "mes"], dropna=False)
+        .size()
+        .reset_index(name="cantidad")
+        .sort_values(["anio", "mes", "tipo_ficha"])
+    )
     por_tipo_mes_list = [
-        {"tipo_ficha": tf, "anio": a, "mes": m, "mes_label": f"{a}-{m:02d}", "cantidad": c}
-        for (tf, a, m), c in sorted(
-            por_tipo_mes.items(),
-            key=lambda kv: (kv[0][1], kv[0][2], kv[0][0]),
-        )
+        {
+            "tipo_ficha": str(r.tipo_ficha),
+            "anio": int(r.anio),
+            "mes": int(r.mes),
+            "mes_label": f"{int(r.anio)}-{int(r.mes):02d}",
+            "cantidad": int(r.cantidad),
+        }
+        for r in por_tipo_mes.itertuples(index=False)
     ]
 
-    muestra = filas[:50]
+    # Muestra (máx. 50) — mismo orden del archivo
+    muestra_df = work.head(50)
+    muestra = [
+        {
+            "tipo_ficha": str(r.tipo_ficha),
+            "nombre_solicitante": str(r.nombre_solicitante),
+            "anio": int(r.anio) if pd.notna(r.anio) else None,
+            "mes": int(r.mes) if pd.notna(r.mes) else None,
+            "mes_label": (
+                f"{int(r.anio)}-{int(r.mes):02d}"
+                if pd.notna(r.anio) and pd.notna(r.mes)
+                else None
+            ),
+        }
+        for r in muestra_df.itertuples(index=False)
+    ]
 
-    # Anomalías: solo valores que aparecen 2+ veces, ordenados por frecuencia descendente
-    nombres_rep = [
-        {"nombre_solicitante": k, "veces": v}
-        for k, v in sorted(cnt_nombre_completo.items(), key=lambda x: (-x[1], x[0]))
-        if v >= 2
+    nombres_rep = (
+        work.loc[work["nombre_solicitante"] != "", "nombre_solicitante"]
+        .value_counts()
+        .loc[lambda s: s >= 2]
+    )
+    nombres_rep_list = [
+        {"nombre_solicitante": str(k), "veces": int(v)}
+        for k, v in nombres_rep.items()
     ]
-    dirs_rep = [
-        {"direccion": k, "veces": v}
-        for k, v in sorted(cnt_direccion.items(), key=lambda x: (-x[1], x[0]))
-        if v >= 2
-    ]
+
+    dirs_rep = (
+        work.loc[work["direccion"] != "", "direccion"]
+        .value_counts()
+        .loc[lambda s: s >= 2]
+    )
+    dirs_rep_list = [{"direccion": str(k), "veces": int(v)} for k, v in dirs_rep.items()]
 
     return {
-        "total_filas": len(filas),
+        "total_filas": int(len(work)),
         "filas_muestra": muestra,
         "por_tipo_ficha": por_tipo_list,
         "por_tipo_anio": por_tipo_anio_list,
         "por_tipo_mes_anio": por_tipo_mes_list,
-        "nombres_repetidos": nombres_rep,
-        "direcciones_repetidas": dirs_rep,
+        "nombres_repetidos": nombres_rep_list,
+        "direcciones_repetidas": dirs_rep_list,
         "warnings": warnings,
     }
