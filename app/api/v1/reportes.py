@@ -7,12 +7,13 @@ from app.db.session import get_db
 from app.core.deps import require_admin
 from app.models import Usuario
 from app.services.reportes_excel import (
+    build_reporte_consolidado_anual_excel,
     build_reporte_pendientes_excel,
     build_reporte_secretaria_excel,
     build_reporte_sector_excel,
     build_reporte_total_excel,
 )
-from app.services.periodo_config import etiqueta_periodo, get_tipo_periodo
+from app.services.periodo_config import etiqueta_periodo, get_tipo_periodo, nombre_periodo
 
 router = APIRouter(prefix="/reportes", tags=["reportes"])
 
@@ -51,6 +52,20 @@ def reporte_total(
     body = build_reporte_total_excel(db, anio, trimestre)
     lab = etiqueta_periodo(get_tipo_periodo(db), trimestre)
     return _xlsx_response(body, f"reporte-total-{anio}-{lab}.xlsx")
+
+
+@router.get("/consolidado-anual")
+def reporte_consolidado_anual(
+    db: Session = Depends(get_db),
+    current_user: Usuario = Depends(require_admin),
+    anio: int = Query(2026),
+    formato: str = Query("xlsx"),
+):
+    """Consolidado del año completo (C1–C3 o T1–T4 según configuración)."""
+    body = build_reporte_consolidado_anual_excel(db, anio)
+    tipo = get_tipo_periodo(db)
+    plural = nombre_periodo(tipo, plural=True).lower().replace(" ", "-")
+    return _xlsx_response(body, f"consolidado-anual-{anio}-{plural}.xlsx")
 
 
 @router.get("/sector/{sector_id}")

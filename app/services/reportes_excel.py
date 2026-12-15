@@ -170,6 +170,179 @@ def _autosize_columns(ws, max_width: int = 48) -> None:
         ws.column_dimensions[letter].width = width
 
 
+def build_reporte_consolidado_anual_excel(db: Session, anio: int) -> bytes:
+    """
+    Excel del año completo (todos los períodos configurados: C1–C3 o T1–T4).
+    No filtra por un solo cuatrimestre/trimestre.
+    """
+    tipo = get_tipo_periodo(db)
+    periodos = numeros_periodo(tipo)
+    nom_plural = nombre_periodo(tipo, plural=True)
+    bold = Font(bold=True)
+
+    total_metas = db.query(func.count(Meta.id)).filter(Meta.activo == True).scalar() or 0
+    con_seg_anio = (
+        db.query(func.count(func.distinct(SeguimientoMeta.meta_id)))
+        .filter(SeguimientoMeta.anio == anio)
+        .scalar()
+    ) or 0
+    pendientes_anio = max(0, int(total_metas) - int(con_seg_anio))
+    prom_anio = (
+        db.query(func.coalesce(func.avg(SeguimientoMeta.porcentaje_cumplimiento), 0))
+        .filter(SeguimientoMeta.anio == anio)
+        .scalar()
+    )
+    porcentaje_prom_anio = float(prom_anio or 0)
+
+    # Promedio % por secretaría y período (+ promedio anual de esa secretaría)
+    sec_period_rows = (
+        db.query(
+            Secretaria.id,
+            Secretaria.nombre,
+            SeguimientoMeta.trimestre,
+            func.avg(SeguimientoMeta.porcentaje_cumplimiento),
+            func.count(SeguimientoMeta.id),
+        )
+        .join(Meta, and_(Meta.secretaria_id == Secretaria.id, Meta.activo == True))
+        .join(
+            SeguimientoMeta,
+            and_(SeguimientoMeta.meta_id == Meta.id, SeguimientoMeta.anio == anio),
+        )
+        .group_by(Secretaria.id, Secretaria.nombre, SeguimientoMeta.trimestre)
+        .all()
+    )
+    metas_por_sec = dict(
+        db.query(Meta.secretaria_id, func.count(Meta.id))
+        .filter(Meta.activo == True)
+        .group_by(Meta.secretaria_id)
+        .all()
+    )
+    by_sec: dict[int, dict] = {}
+    for sid, nombre, trim, avg_pct, _cnt in sec_period_rows:
+        if sid not in by_sec:
+            by_sec[sid] = {"nombre": nombre, "t": {}}
+        by_sec[sid]["t"][int(trim)] = float(avg_pct or 0)
+
+    # Incluir secretarías sin seguimiento en el año
+    for sec in db.query(Secretaria).order_by(Secretaria.nombre).all():
+        if sec.id not in by_sec:
+            by_sec[sec.id] = {"nombre": sec.nombre, "t": {}}
+
+    wb = Workbook()
+    ws0 = wb.active
+    ws0.title = "Resumen"
+    ws0["A1"] = f"Consolidado anual — Año {anio} · {nom_plural}"
+    ws0["A1"].font = bold
+    resumen_rows = [
+        ("Total metas activas", int(total_metas)),
+        (f"Con seguimiento en al menos un {nombre_periodo(tipo).lower()} del año", int(con_seg_anio)),
+        ("Pendientes (sin ningún seguimiento en el año)", int(pendientes_anio)),
+        ("% cumplimiento promedio (todos los períodos del año)", round(porcentaje_prom_anio, 2)),
+    ]
+    for i, (k, v) in enumerate(resumen_rows, start=3):
+        ws0.cell(row=i, column=1, value=k).font = bold
+        ws0.cell(row=i, column=2, value=v)
+    _autosize_columns(ws0)
+
+    ws1 = wb.create_sheet("Por secretaría")
+    header_sec = ["ID", "Secretaría", "Total metas", *[etiqueta_periodo(tipo, n) for n in periodos], "Promedio año"]
+    ws1.append(header_sec)
+    for c in ws1[1]:
+        c.font = bold
+    for sid in sorted(by_sec.keys(), key=lambda i: by_sec[i]["nombre"]):
+        info = by_sec[sid]
+        vals = [info["t"].get(n) for n in periodos]
+        con_dato = [v for v in vals if v is not None]
+        prom = round(sum(con_dato) / len(con_dato), 2) if con_dato else ""
+        ws1.append(
+            [
+                sid,
+                info["nombre"],
+                int(metas_por_sec.get(sid, 0)),
+                *[round(v, 2) if v is not None else "" for v in vals],
+                prom,
+            ]
+        )
+    _autosize_columns(ws1)
+
+    # Cobertura: % de metas con seguimiento por período
+    ws2 = wb.create_sheet(f"Cobertura por {nombre_periodo(tipo).lower()}")
+    cobertura_header = ["Secretaría", *[etiqueta_periodo(tipo, n) for n in periodos]]
+    ws2.append(cobertura_header)
+    for c in ws2[1]:
+        c.font = bold
+
+    # metas con seguimiento por secretaría/período
+    cov_rows = (
+        db.query(
+            Secretaria.id,
+            Secretaria.nombre,
+            SeguimientoMeta.trimestre,
+            func.count(func.distinct(SeguimientoMeta.meta_id)),
+        )
+        .join(Meta, and_(Meta.secretaria_id == Secretaria.id, Meta.activo == True))
+        .join(
+            SeguimientoMeta,
+            and_(SeguimientoMeta.meta_id == Meta.id, SeguimientoMeta.anio == anio),
+        )
+        .group_by(Secretaria.id, Secretaria.nombre, SeguimientoMeta.trimestre)
+        .all()
+    )
+    cov_map: dict[int, dict] = {}
+    for sid, nombre, trim, cnt in cov_rows:
+        if sid not in cov_map:
+            cov_map[sid] = {"nombre": nombre, "t": {}}
+        cov_map[sid]["t"][int(trim)] = int(cnt)
+    for sec in db.query(Secretaria).order_by(Secretaria.nombre).all():
+        if sec.id not in cov_map:
+            cov_map[sec.id] = {"nombre": sec.nombre, "t": {}}
+    for sid in sorted(cov_map.keys(), key=lambda i: cov_map[i]["nombre"]):
+        info = cov_map[sid]
+        total_m = int(metas_por_sec.get(sid, 0))
+        row = [info["nombre"]]
+        for n in periodos:
+            c = info["t"].get(n, 0)
+            pct = round((c / total_m) * 100, 1) if total_m else ""
+            row.append(pct)
+        ws2.append(row)
+    _autosize_columns(ws2)
+
+    _append_sheet_metas_seguimiento_trimestres(wb, db, anio, bold)
+    # Añadir columnas de total año al final de "Metas y seguimiento"
+    ws_metas = wb["Metas y seguimiento"]
+    # Columnas base = 7; luego 6 por período
+    col_total_ej = 7 + len(periodos) * 6 + 1
+    col_total_pct = col_total_ej + 1
+    ws_metas.cell(row=1, column=col_total_ej, value="Total año — Valor ejecutado").font = bold
+    ws_metas.cell(row=1, column=col_total_pct, value="Total año — % cumplimiento (prom.)").font = bold
+    for r in range(2, ws_metas.max_row + 1):
+        # sumar columnas de valor ejecutado de cada período (primera de cada bloque de 6)
+        suma = 0.0
+        pcts: list[float] = []
+        for i, _t in enumerate(periodos):
+            col_ej = 8 + i * 6  # Valor ejecutado del período
+            col_pct = col_ej + 2  # % cumplimiento
+            v_ej = ws_metas.cell(row=r, column=col_ej).value
+            v_pct = ws_metas.cell(row=r, column=col_pct).value
+            if isinstance(v_ej, (int, float)):
+                suma += float(v_ej)
+            if isinstance(v_pct, (int, float)):
+                pcts.append(float(v_pct))
+        ws_metas.cell(row=r, column=col_total_ej, value=suma if suma or pcts else "")
+        ws_metas.cell(
+            row=r,
+            column=col_total_pct,
+            value=round(sum(pcts) / len(pcts), 2) if pcts else "",
+        )
+    ws_metas.column_dimensions[get_column_letter(col_total_ej)].width = 22
+    ws_metas.column_dimensions[get_column_letter(col_total_pct)].width = 28
+
+    buf = io.BytesIO()
+    wb.save(buf)
+    buf.seek(0)
+    return buf.getvalue()
+
+
 def build_reporte_total_excel(db: Session, anio: int, trimestre: int) -> bytes:
     data = dashboard_global(db, anio, trimestre)
     wb = Workbook()
